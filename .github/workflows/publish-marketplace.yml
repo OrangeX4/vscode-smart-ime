@@ -38,7 +38,12 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         env:
           REQUESTED_VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
+          if [[ "$DRY_RUN" == "false" && "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "Publishing requires the main branch." >&2
+            exit 1
+          fi
           node -e 'const p = require("./package.json"); if (p.version !== process.env.REQUESTED_VERSION) throw new Error("Requested version must exactly match package.json")'
       - run: npm ci
       - run: npm run compile
@@ -57,6 +62,7 @@ jobs:
           source = json.loads(Path('package.json').read_text())
           with zipfile.ZipFile(Path(os.environ['RUNNER_TEMP']) / 'extension.vsix') as archive:
               assert archive.testzip() is None
+              assert not any(name.startswith('extension/.github/') for name in archive.namelist())
               packaged = json.loads(archive.read('extension/package.json'))
               for key in ('publisher', 'name', 'version', 'main'):
                   assert packaged[key] == source[key], f'VSIX {key} mismatch'
@@ -86,6 +92,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.dry_run == false
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: marketplace-publish
+      cancel-in-progress: false
     environment: marketplace
     permissions:
       contents: read
