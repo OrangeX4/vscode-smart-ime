@@ -1,0 +1,101 @@
+name: Publish to VS Code Marketplace
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/publish-marketplace.yml'
+      - 'src/**'
+      - 'package*.json'
+      - '.vscodeignore'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Exact version in package.json (for example, 0.2.7)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Package and validate only; do not publish'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Validate requested version
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          node -e 'const p = require("./package.json"); if (p.version !== process.env.REQUESTED_VERSION) throw new Error("Requested version must exactly match package.json")'
+      - run: npm ci
+      - run: npm run compile
+      - run: npm run lint
+      - name: Package
+        run: npx --yes @vscode/vsce@4.1.1 package --githubBranch main --out "${RUNNER_TEMP}/extension.vsix"
+      - name: Validate VSIX
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import zipfile
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          source = json.loads(Path('package.json').read_text())
+          with zipfile.ZipFile(Path(os.environ['RUNNER_TEMP']) / 'extension.vsix') as archive:
+              assert archive.testzip() is None
+              packaged = json.loads(archive.read('extension/package.json'))
+              for key in ('publisher', 'name', 'version', 'main'):
+                  assert packaged[key] == source[key], f'VSIX {key} mismatch'
+              assert f"{packaged['publisher']}.{packaged['name']}" == 'OrangeX4.vscode-smart-ime'
+              assert 'extension/' + packaged['main'].removeprefix('./') in archive.namelist()
+              for dependency in packaged.get('dependencies', {}):
+                  assert f'extension/node_modules/{dependency}/package.json' in archive.namelist()
+              manifest = ElementTree.fromstring(archive.read('extension.vsixmanifest'))
+              identity = manifest.find('.//{*}Identity')
+              assert identity is not None
+              assert identity.attrib['Id'] == packaged['name']
+              assert identity.attrib['Publisher'] == packaged['publisher']
+              assert identity.attrib['Version'] == packaged['version']
+          PYTHON
+          cd "${RUNNER_TEMP}"
+          sha256sum extension.vsix > extension.vsix.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: marketplace-vsix
+          path: |
+            ${{ runner.temp }}/extension.vsix
+            ${{ runner.temp }}/extension.vsix.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.dry_run == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: marketplace
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: marketplace-vsix
+      - run: sha256sum --check extension.vsix.sha256
+      - run: npx --yes @vscode/vsce@4.1.1 publish --oidc --packagePath extension.vsix
